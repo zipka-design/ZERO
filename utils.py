@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import os
+from datetime import datetime
 
 def _load_json(path: str | Path):
     with open(path, encoding="utf-8") as f:
@@ -23,3 +24,7 @@ def _make_list_from_dict(data: dict) -> list[dict]:
             steps = value if isinstance(value, list) else [value]
             prepare_data.extend(steps)
     return prepare_data
+
+def _now() -> str:
+    now = datetime.now().astimezone()
+    return now.isoformat(timespec="seconds")

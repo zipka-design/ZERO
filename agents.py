@@ -1,110 +1,26 @@
 import logging
 import uuid
-from datetime import datetime, timedelta
 from google import genai
 import os
 from dotenv import load_dotenv
-import json
-import queue
 import threading
-from datetime import datetime
-from utils import _make_list_from_dict, _get_free_index
+from utils import _make_list_from_dict, _get_free_index, _now
 from mcp.server.mcpserver import MCPServer
+import asyncio
+from openai import OpenAI
+from openai import BadRequestError
 
 load_dotenv()
 
-class Input:
-    def __init__(self,
-                 role: str = "user",
-                 data: str = "",
-                 _from: str = "user"):
-        self.role = role
-        self.data = data
-        self._from= _from
-
-        self.input = self._build()
-    def _build(self):
-        return {}
-    def _now(self) -> str:
-        """Получить текущую дату"""
-        now = datetime.now().astimezone()
-        return now.isoformat(timespec="seconds")
-    def _internal_communication(self, _from: str, text: str):
-        now = self._now()
-        return {
-            "type": "message",
-            "source": _from,
-            "content": {
-                "type": "text",
-                "data": text
-            },
-            "timestamp": now
-        }
-    def __str__(self):
-        return json.dumps({
-            "role": self.role,
-            "data": self.data,
-            "input": self.input,
-            "_from": self._from,
-        }, ensure_ascii=False, indent=2)
-
-class Image(Input):
-    pass
-
-class Text(Input):
-    FALLBACK = "Пользователь ничего не просил"
-
-    def _build(self):
-        text = json.dumps(self._internal_communication(_from=self._from, text=self.data), ensure_ascii=False)
-        return {
-            "type": "user_input" if self.role == "user" else "model_output",
-            "content": [
-                {"type": "text",
-                 "text": text
-                 }
-            ],
-        }
-
-class Tool_call(Input):
-    pass
-
-class Tool_result():
-    def __init__(self,
-                 name: str,
-                 call_id: str,
-                 result: dict):
-        self.name = name
-        self.call_id = call_id
-        self.result = result
-
-        self.output = self._build()
-    def _build(self):
-        r = {
-            "type": "function_result",
-            "name": self.name,
-            "call_id": self.call_id,
-            "result": [{"type": "text", "text": json.dumps(self.result)}],
-        }
-        return r
-
-def make_tool(
-            name: str,
-            description: str,
-            parameters: dict,
-    ):
-    return {
-        "type": "function",
-        "name": name,
-        "description": description,
-        "parameters": parameters,
-    }
+from inputs import *
+from mcpManager import *
 
 class Interaction:
     def __init__(self,
                  client,
                  model,
                  base_instruction: str = None,
-                 debug:bool = False,):
+                 debug: bool = False,):
         self.client = client
         self.model = model
         self.base_instruction = base_instruction
@@ -124,12 +40,11 @@ class Interaction:
             self.logger.addHandler(handler)
             self.logger.propagate = False
 
-    def run(
+    async def run(
             self,
             input: Input,
             history: dict | None = None,
-            mcp_servers: list | None = None,
-            response_format: type | None = None,
+            mcp_manager: MCPManager | None = None,
             system_instruction: str = None,
     ) -> list[dict]:
         self.logger.info(f"Начинаем")
@@ -147,64 +62,73 @@ class Interaction:
         prepare_history.append(input.input)
         self.logger.debug(f"prepare_history: {prepare_history}")
 
+        prepare_history = [Text(data=prepare_system_instruction, role="system").input] + prepare_history
+
         """Подготовленная инструменты для ии"""
         prepare_tools = []
-        tools = []
-        for mcp in mcp_servers or []:
-            for tool in mcp._tool_manager.list_tools():
-                prepare_tools.append(make_tool(name=tool.name, description=tool.description, parameters=tool.parameters))
-                tools.append(tool)
+        #print(manager.get_tools_sync())
+        for tool in await mcp_manager.get_tools():
+            prepare_tools.append(
+                make_tool(name=tool["name"],
+                          description=tool["description"],
+                          parameters=tool["inputSchema"])
+            )
 
         """Входим в цикл ии"""
         self.logger.debug(f"Отправляем к ии запрос")
         return_history = []
         while True:
-            i = self.client.interactions.create(
-                model=self.model,
-                input=prepare_history,
-                response_format=response_format,
-                system_instruction=prepare_system_instruction,
-                store=False,
-                tools=prepare_tools,
-            )
+            try:
+                i = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=prepare_history,
+                    tools=prepare_tools,
+                )
+            except BadRequestError as e:
+                print(e.response.text)
+                raise
+            msg = i.choices[0].message
 
-            call_tool = False
-            new_steps = []
-            for step in i.steps or []:
-                d = step.model_dump()
-                new_steps.append(d)
+            #assistant_msg = {"role": "assistant", "content": msg.content or ""}
+            if msg.tool_calls:
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": msg.content or "",
+                    # model_dump сохраняет extra_content.google.thought_signature
+                    "tool_calls": [
+                        tc.model_dump(exclude_none=True) for tc in msg.tool_calls
+                    ],
+                }
+                #print (assistant_msg)
 
-                if step.type == "function_call":
-                    self.logger.debug(f"ИИ вызвало инструмент: {step.name}")
-                    self.logger.debug(f"С аргументами: {step.arguments}")
+                prepare_history.append(assistant_msg)
+                return_history.append(assistant_msg)
 
-                    call_tool = True
-                    fn = next((t for t in tools if t.name == step.name), None)
+                for tool_call in msg.tool_calls:
+                    self.logger.debug(f"ИИ вызвало инструмент: {tool_call.function.name}")
+                    self.logger.debug(f"С аргументами: {tool_call.function.arguments}")
+                    try:
+                        args = json.loads(tool_call.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    try:
+                        result = await mcp_manager.call_tool(tool_call.function.name, args)
+                    except Exception as e:
+                        result = {"error": f"{type(e).__name__}: {e}"}
 
-                    if fn is None:
-                        result = {"error": f"инструмент {step.name!r} не существует"}
-                    else:
-                        try:
-                            result = fn.fn(**(step.arguments or {}))
-                        except Exception as e:
-                            result = {"error": f"{type(e).__name__}: {e}"}
+                    tool_msg = Tool_result(
+                        call_id=tool_call.id,
+                        content=json.dumps(result, ensure_ascii=False)
+                    ).output
+                    prepare_history.append(tool_msg)
+                    return_history.append(tool_msg)
+                continue
 
-                    new_steps.append(Tool_result(
-                        name=step.name, call_id=step.id, result=result,
-                    ).output)
-
-                if step.type == "model_output":
-                    self.logger.debug(f"Ответ ИИ: {i.output_text}")
-
-            return_history.extend(new_steps)
-            prepare_history += new_steps
-
-            if not call_tool:
-                self.logger.debug(f"Закончили ии не вызвала инструмент ")
-                break
-
-        #self.logger.debug(f"return_history: {return_history}")
-        return return_history
+            assistant_msg = {"role": "assistant", "content": msg.content or ""}
+            prepare_history.append(assistant_msg)
+            return_history.append(assistant_msg)
+            self.logger.debug(f"Ответ ИИ: {msg.content}")
+            return return_history
 
 
     def __str__(self):
@@ -218,15 +142,13 @@ class Agent:
     def __init__(self,
                  name: str,
                  color: tuple,
-                 response_format: type | None = None,
-                 interaction: Interaction = None,
+                 interaction: Interaction = "",
                  debug: bool = False,
                  mcp_servers: list | None = None,
                  instruction: str = None,
                  ):
         #настройка
         self.name = name
-        self.response_format = response_format
         self.interaction = interaction
         self.debug = debug
         self.mcp_servers = mcp_servers
@@ -235,16 +157,12 @@ class Agent:
         self.id = str(uuid.uuid4())
 
         self.history: dict = {}
-        self.input_queue = queue.Queue()
-        # {
-        #     "id":{
-        #        "seconds": int
-        #        "text": str
-        #    }
-        # }
+        self._history_lock = asyncio.Lock()
+        self.free_history_index = 0
+        #
         self.schedules = {}
-        self.mcp = self._make_mcp()
-        self.mcp_servers = [self.mcp, *(mcp_servers or [])]
+
+        self.mcp_manager = MCPManager()
 
         self.stop_event = threading.Event()
         self.thread = None
@@ -263,129 +181,123 @@ class Agent:
             self.logger.addHandler(handler)
             self.logger.propagate = False
 
-    def invoke(self, first_input: Input):
-        pending = first_input
+        self._mcp_ready = False
+        self._mcp_lock = None
 
-        while not self.stop_event.is_set():
-            prepare_instruction = f"""Тебя зовут: {self.name}
-Твой цвет в формате rgb: {self.color}
+        self._queue = asyncio.Queue()
+        self._run_task = None
 
-Ты агент работаешь бесконечно, занимайся разными делами. Твоя задача помогать пользователю, например что-то не забыть, о чем-то напомнить
-не спрашивай у пользователя что еще надо сделать, думай о своем пока не наступит время выполнять
-
-{self.instruction}
-"""
-            if pending is None:
-                pending = self._pop_due_schedule()
-            if pending is None:
-                try:
-                    pending = self.input_queue.get(timeout=self._next_timeout())
-                    if pending is None:  # stop()
-                        break
-                except queue.Empty:
-                    pending = self._pop_due_schedule()
-                    if pending is None:
-                        pending = Text(data="")
-
-            self.logger.info(f"Отправляем запрос к interaction")
-
-            response = self.interaction.run(
-                input=pending,
-                history=self.history,
-                mcp_servers=self.mcp_servers,
-                response_format=self.response_format,
-                system_instruction=prepare_instruction,
-            )
-            self.logger.debug(f"response: {response}")
-
-            list_indexs = (int(k) for k in self.history)
-            index = str(_get_free_index(list_indexs))
-            self.history[index] = {"input": pending.input, "output": response}
-
-            pending = None
-
-    def start(self, input: Input = Text()):
-        if self.thread and self.thread.is_alive():
+    async def _ensure_mcp(self):
+        if self._mcp_ready:
             return
-        self.stop_event.clear()
+        if self._mcp_lock is None:
+            self._mcp_lock = asyncio.Lock()
+        async with self._mcp_lock:
+            if not self._mcp_ready:
+                await self._build_mcp()
+                self._mcp_ready = True
 
-        self.thread = threading.Thread(
-            target=self.invoke,
-            args=(input,),
-            daemon=True,
-        )
-        self.thread.start()
-    def stop(self):
-        self.stop_event.set()
-        self.input_queue.put(None)
-    def join(self, timeout=None):
-        if self.thread:
-            self.thread.join(timeout)
-    def send(self,input: Input):
-        self.input_queue.put(input)
+    async def warm_up(self):
+        await self._ensure_mcp()
 
-    def add_schedule(self, text: str, seconds: int, at: str | None = None):
-        now = datetime.now().astimezone()
-        if (seconds is None) == (at is None):
-            return "error: укажи ровно одно из seconds / at"
-        try:
-            if seconds is not None:
-                due = now + timedelta(seconds=int(seconds))
-            else:
-                due = datetime.fromisoformat(at)
-                if due.tzinfo is None:
-                    due = due.astimezone()
-        except (TypeError, ValueError) as e:
-            return f"error: {e}"
-        if due <= now:
-            return f"error: время уже прошло, сейчас {now.isoformat(timespec='seconds')}"
+    async def close(self):
+        async with self._history_lock:
+            await self.mcp_manager.close()
 
-        list_idxs = (int(k) for k in self.schedules)
-        idx = str(_get_free_index(list_idxs))
+    async def _build_mcp(self):
+        for i in self.mcp_servers or []:
+            server_name, command, args = i
+            await self.mcp_manager.connect(server_name, command, args)
 
-        self.schedules[idx] = {
-            "due_at": due,
-            "text": text,
-        }
-        self.logger.debug(f"schedule: {self.schedules}")
-
-        return f"scheduled {idx} at {due.isoformat(timespec='seconds')}"
-
-    def _pop_due_schedule(self):
-        now = datetime.now().astimezone()
-        for k, s in list(self.schedules.items()):
-            if s["due_at"] <= now:
-                del self.schedules[k]
-                return Text(data=f"Напоминание: {s['text']}", _from="schedule")
-        return None
-
-    def _next_timeout(self) -> float:
-        if not self.schedules:
-            return 100.0
-        nearest = min(s["due_at"] for s in self.schedules.values())
-        return max(0.0, min(100.0, (nearest - datetime.now().astimezone()).total_seconds()))
-
-    def _make_mcp(self):
         mcp = MCPServer(f"ZERO.{self.name}")
-
-        @mcp.tool()
-        def schedule(text: str, seconds: int | None = None, at: str | None = None) -> str:
-            """Напоминание. seconds — через сколько секунд; at — точное время ISO 8601 с поясом
-            (напр. 2026-12-22T09:00:00+03:00). Укажи ровно одно."""
-            return self.add_schedule(text=text, seconds=seconds, at=at)
 
         @mcp.tool()
         def get_time() -> str:
             """Текущее время с часовым поясом"""
-            return datetime.now().astimezone().isoformat(timespec="seconds")
+            return _now()
 
-        return mcp
+        @mcp.tool()
+        def print_to_user(text: str) -> str:
+            """Отправляет пользователю text"""
+            print(text)
+            return "done"
+        await self.mcp_manager.connect_local(f"ZERO_{self.name}", mcp)
+
+    async def invoke(self, pending: Input, extra_instruction: str = "", use_histoty: bool = True):
+        await self._ensure_mcp()
+
+        prepare_instruction = f"""Тебя зовут: {self.name}
+Твой цвет в формате rgb: {self.color}
+
+{extra_instruction}
+{self.instruction}
+"""
+        if use_histoty:
+            async with self._history_lock:
+                index = str(self.free_history_index)
+                self.free_history_index += 1
+
+                self.logger.info(f"ИНПУТ: {pending.data}")
+                self.logger.info(f"Отправляем запрос к interaction")
+
+                response = await self.interaction.run(
+                    input=pending,
+                    history=self.history,
+                    mcp_manager=self.mcp_manager,
+                    system_instruction=prepare_instruction,
+                )
+                self.logger.debug(f"response: {response}")
+                self.history[index] = {"input": pending.input, "output": response}
+
+                return self.history[index]
+        else:
+            self.logger.info(f"ИНПУТ: {pending.data}")
+            self.logger.info(f"Отправляем запрос к interaction")
+
+            response = await self.interaction.run(
+                input=pending,
+                mcp_manager=self.mcp_manager,
+                system_instruction=prepare_instruction,
+            )
+            self.logger.debug(f"response: {response}")
+
+            return {"input": pending.input, "output": response}
+
+    async def run(self):
+        extra_instruction = """Ты работаешь бесконечно твоя задача помогать пользователю. Твох разиышлений он не увидит, используй соответствующий инструмент
+"""
+        self.logger.debug(f"Пошла работа")
+        while True:
+            item = await self._queue.get()  # спим, пока нет сообщений
+            if item is None:  # сигнал остановки
+                break
+
+            pending, future = item
+            try:
+                result = await self.invoke(pending, extra_instruction)
+            except Exception as e:
+                if not future.done():
+                    future.set_exception(e)
+            else:
+                if not future.done():
+                    future.set_result(result)
+
+    async def send(self, pending: Input):
+        future = asyncio.get_running_loop().create_future()
+        await self._queue.put((pending, future))
+        return await future
+
+    async def stop(self):
+        await self._queue.put(None)
+        if self._run_task is not None:
+            await self._run_task
+            self._run_task = None
+
     def __str__(self):
         return json.dumps({
             "name": self.name,
             "color": self.color,
             "instruction": self.instruction,
-            "response_format": self.response_format,
             "id": self.id,
             "interaction": self.interaction,
             "history": self.history,
@@ -393,7 +305,8 @@ class Agent:
             #"self": self,
         }, ensure_ascii=False, indent=2, default=str)
 
-client = genai.Client(api_key=os.getenv("GEMINI_API"))
+#client = OpenAI(api_key=os.getenv("GEMINI_API"),base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
+client = OpenAI(api_key=os.getenv("GEMINI_API"),base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
 
 debug = True
 
@@ -412,8 +325,25 @@ verity = Agent(
     debug = debug
 )
 
+async def main():
+    print(await verity.invoke(Text(data="привет, запомни 2 ")))
+    print(await verity.invoke(Text(data="какое число запомнил"), use_histoty=False))
+    # await verity.warm_up()
+    # verity._run_task = asyncio.create_task(verity.run())
+    #
+    # try:
+    #     while True:
+    #         text = await asyncio.to_thread(input, "Вы: ")
+    #         if text.strip().lower() in ("exit", "quit", "выход"):
+    #             break
+    #
+    #         result = await verity.send(Text(data=text))
+    #         print("Агент:", result["output"])
+    # finally:
+    #     await verity.stop()
+    #     await verity.close()
+
 if __name__ == "__main__":
-    verity.start(Text(data="Поставь напоминание через 60 секунд открыть окно"))
-    while True:
-        i = input("> ")
-        verity.send(Text(data=i))
+    asyncio.run(main())
+
+print(verity.history)
